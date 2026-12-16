@@ -1,0 +1,560 @@
+-- ============================================================
+--  VAIPERXMOD // CYBER AIM SYSTEM  (Cyberpunk Red Edition)
+-- ============================================================
+if getgenv().VaiperX then pcall(getgenv().VaiperX.Stop) end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local LocalPlayer = Players.LocalPlayer
+
+local Hub = { Running = true, Flags = {}, Conns = {}, ESP = {}, Drawings = {} }
+getgenv().VaiperX = Hub
+
+Hub.Flags = {
+    SilentAim = true, FOV = 120, Aim = false, AimKey = Enum.KeyCode.E, Smooth = 0.25,
+    AimPart = "Head", VisCheck = true, FovCircle = true,
+    ESP = true, ESPBox = true, ESPName = true, ESPHealth = true, ESPDist = true, ESPTracer = true, ESPHead = true,
+    MaxDist = 900,
+}
+
+local C = {
+    bg = Color3.fromRGB(9, 9, 12), panel = Color3.fromRGB(16, 16, 21), panel2 = Color3.fromRGB(24, 24, 31),
+    red = Color3.fromRGB(255, 26, 44), redSoft = Color3.fromRGB(255, 80, 100), redDark = Color3.fromRGB(92, 8, 16),
+    text = Color3.fromRGB(232, 232, 240), dim = Color3.fromRGB(120, 120, 138), line = Color3.fromRGB(42, 42, 54),
+}
+
+local function new(class, props)
+    local inst = Instance.new(class)
+    for k, v in pairs(props) do if k ~= "Parent" then inst[k] = v end end
+    if props.Parent then inst.Parent = props.Parent end
+    return inst
+end
+
+-- ================= SILENT AIM (game's own system) =================
+local SA, OrigSetCaliber
+for _, v in pairs(getgc(true)) do
+    if type(v) == "table" and rawget(v, "TanHalfFOV") and rawget(v, "MaxRadius") then SA = v break end
+end
+if SA then
+    OrigSetCaliber = SA._setCaliber
+    SA._setCaliber = function(self)
+        local fov = Hub.Flags.FOV or 120
+        self.TanHalfFOV = math.tan(math.rad(fov / 2))
+        self.MaxRadius = 900
+        self.Enabled = Hub.Flags.SilentAim == true
+    end
+    SA:_setCaliber()
+end
+for _, v in pairs(getgc(true)) do
+    if type(v) == "table" and rawget(v, "mark") and rawget(v, "sample") and rawget(v, "digest") then
+        v.mark = function() end
+        v.sample = function() end
+        v.add = function() end
+    end
+end
+
+-- ================= TARGETS =================
+local function getTargets()
+    local list = {}
+    local gl = workspace:FindFirstChild("GameLogic")
+    local folder = gl and gl:FindFirstChild("Characters")
+    if not folder then return list end
+    local myModel = folder:FindFirstChild(LocalPlayer.Name)
+    for _, m in ipairs(folder:GetChildren()) do
+        if m ~= myModel and m ~= LocalPlayer.Character then
+            local hum = m:FindFirstChildOfClass("Humanoid")
+            local hrp = m:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and hrp then
+                list[#list + 1] = { model = m, hum = hum, hrp = hrp, head = m:FindFirstChild("Head") or hrp }
+            end
+        end
+    end
+    return list
+end
+
+local function keyDown(k)
+    if typeof(k) ~= "EnumItem" then return false end
+    if k.EnumType == Enum.KeyCode then return UIS:IsKeyDown(k) end
+    if k.EnumType == Enum.UserInputType then return UIS:IsMouseButtonPressed(k) end
+    return false
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+local function isVisible(from, to, model)
+    local filter = { LocalPlayer.Character, workspace.CurrentCamera, model }
+    local gl = workspace:FindFirstChild("GameLogic")
+    local myModel = gl and gl:FindFirstChild("Characters") and gl.Characters:FindFirstChild(LocalPlayer.Name)
+    if myModel then table.insert(filter, myModel) end
+    rayParams.FilterDescendantsInstances = filter
+    return workspace:Raycast(from, to - from, rayParams) == nil
+end
+
+local function getBestTarget(fovDeg)
+    local cam = workspace.CurrentCamera
+    local camPos = cam.CFrame.Position
+    local look = cam.CFrame.LookVector
+    local best, bestAng = nil, fovDeg / 2
+    for _, t in ipairs(getTargets()) do
+        local part = (Hub.Flags.AimPart == "Head") and t.head or t.hrp
+        local pos = part.Position
+        local dir = pos - camPos
+        local dist = dir.Magnitude
+        if dist > 1 and dist <= Hub.Flags.MaxDist then
+            local ang = math.deg(math.acos(math.clamp(look:Dot(dir.Unit), -1, 1)))
+            if ang <= bestAng then
+                if (not Hub.Flags.VisCheck) or isVisible(camPos, pos, t.model) then
+                    best, bestAng = t, ang
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- ================= DRAWINGS =================
+local fovCircle = Drawing.new("Circle")
+fovCircle.Thickness = 1.6
+fovCircle.Color = C.red
+fovCircle.Transparency = 0.85
+fovCircle.NumSides = 72
+fovCircle.Filled = false
+fovCircle.Visible = false
+table.insert(Hub.Drawings, fovCircle)
+
+local function clearESP()
+    for _, d in pairs(Hub.ESP) do
+        for _, o in pairs(d) do pcall(function() o:Remove() end) end
+    end
+    Hub.ESP = {}
+end
+
+local function updateESP()
+    local cam = workspace.CurrentCamera
+    local vp = cam.ViewportSize
+    if not Hub.Flags.ESP then
+        if next(Hub.ESP) then clearESP() end
+        return
+    end
+    local alive = {}
+    for _, t in ipairs(getTargets()) do
+        local d = Hub.ESP[t.model]
+        if not d then
+            d = {
+                box = Drawing.new("Square"), hpBg = Drawing.new("Square"), hp = Drawing.new("Square"),
+                name = Drawing.new("Text"), dist = Drawing.new("Text"),
+                tracer = Drawing.new("Line"), head = Drawing.new("Circle"),
+            }
+            d.box.Thickness = 1.5; d.box.Color = C.red; d.box.Filled = false
+            d.hpBg.Filled = true; d.hpBg.Color = Color3.fromRGB(18, 18, 24)
+            d.hp.Filled = true; d.hp.Color = C.red
+            d.name.Size = 13; d.name.Font = 2; d.name.Center = true; d.name.Outline = true
+            d.name.OutlineColor = Color3.fromRGB(0, 0, 0); d.name.Color = Color3.fromRGB(255, 255, 255)
+            d.dist.Size = 12; d.dist.Font = 2; d.dist.Center = true; d.dist.Outline = true
+            d.dist.OutlineColor = Color3.fromRGB(0, 0, 0); d.dist.Color = C.redSoft
+            d.tracer.Thickness = 1; d.tracer.Color = C.red; d.tracer.Transparency = 0.55
+            d.head.Radius = 3; d.head.Filled = true; d.head.Color = C.red; d.head.NumSides = 12
+            Hub.ESP[t.model] = d
+        end
+        alive[t.model] = true
+        local camPos = cam.CFrame.Position
+        local dist = (t.hrp.Position - camPos).Magnitude
+        local headPos = t.head.Position + Vector3.new(0, 0.55, 0)
+        local footPos = t.hrp.Position - Vector3.new(0, 3, 0)
+        local hs, on1 = cam:WorldToViewportPoint(headPos)
+        local fs, on2 = cam:WorldToViewportPoint(footPos)
+        local show = on1 and on2 and dist <= Hub.Flags.MaxDist
+        if show then
+            local h = math.abs(fs.Y - hs.Y)
+            local w = h * 0.55
+            local x = hs.X - w / 2
+            local y = hs.Y
+            d.box.Visible = Hub.Flags.ESPBox
+            d.box.Position = Vector2.new(x, y)
+            d.box.Size = Vector2.new(w, h)
+            local hpFrac = math.clamp(t.hum.Health / math.max(t.hum.MaxHealth, 1), 0, 1)
+            d.hpBg.Visible = Hub.Flags.ESPHealth
+            d.hp.Visible = Hub.Flags.ESPHealth
+            d.hpBg.Position = Vector2.new(x - 6, y)
+            d.hpBg.Size = Vector2.new(3, h)
+            d.hp.Position = Vector2.new(x - 6, y + h * (1 - hpFrac))
+            d.hp.Size = Vector2.new(3, h * hpFrac)
+            d.hp.Color = Color3.fromRGB(255, math.floor(60 * hpFrac), math.floor(70 * hpFrac))
+            d.name.Visible = Hub.Flags.ESPName
+            d.name.Text = t.model.Name
+            d.name.Position = Vector2.new(hs.X, y - 16)
+            d.dist.Visible = Hub.Flags.ESPDist
+            d.dist.Text = string.format("[%dm]", math.floor(dist))
+            d.dist.Position = Vector2.new(hs.X, y + h + 2)
+            d.tracer.Visible = Hub.Flags.ESPTracer
+            d.tracer.From = Vector2.new(vp.X / 2, vp.Y)
+            d.tracer.To = Vector2.new(hs.X, y + h)
+            local hp2, on3 = cam:WorldToViewportPoint(t.head.Position)
+            d.head.Visible = Hub.Flags.ESPHead and on3
+            d.head.Position = Vector2.new(hp2.X, hp2.Y)
+        else
+            for _, o in pairs(d) do o.Visible = false end
+        end
+    end
+    for model, d in pairs(Hub.ESP) do
+        if not alive[model] then
+            for _, o in pairs(d) do pcall(function() o:Remove() end) end
+            Hub.ESP[model] = nil
+        end
+    end
+end
+
+-- ================= RENDER LOOP =================
+local function onRender()
+    local cam = workspace.CurrentCamera
+    local vp = cam.ViewportSize
+    if Hub.Flags.FovCircle then
+        local r = (math.tan(math.rad(Hub.Flags.FOV / 2)) / math.tan(math.rad(cam.FieldOfView / 2))) * (vp.Y / 2)
+        fovCircle.Position = Vector2.new(vp.X / 2, vp.Y / 2)
+        fovCircle.Radius = math.clamp(r, 4, 4000)
+        fovCircle.Visible = true
+    else
+        fovCircle.Visible = false
+    end
+    if Hub.Flags.Aim and keyDown(Hub.Flags.AimKey) then
+        local t = getBestTarget(Hub.Flags.FOV)
+        if t then
+            local part = (Hub.Flags.AimPart == "Head") and t.head or t.hrp
+            cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, part.Position), Hub.Flags.Smooth)
+        end
+    end
+    updateESP()
+end
+RunService:BindToRenderStep("VaiperX_Render", Enum.RenderPriority.Camera.Value + 1, onRender)
+
+task.spawn(function()
+    while Hub.Running do
+        if SA then
+            local want = math.tan(math.rad(Hub.Flags.FOV / 2))
+            if math.abs(SA.TanHalfFOV - want) > 0.0001 then SA.TanHalfFOV = want end
+            if SA.MaxRadius ~= 900 then SA.MaxRadius = 900 end
+            if SA.Enabled ~= (Hub.Flags.SilentAim == true) then SA.Enabled = (Hub.Flags.SilentAim == true) end
+        end
+        task.wait(0.25)
+    end
+end)
+
+table.insert(Hub.Conns, LocalPlayer.Idled:Connect(function()
+    local vu = game:GetService("VirtualUser")
+    vu:CaptureController(); vu:ClickButton2(Vector2.new())
+end))
+
+-- ================= UI =================
+local gui = new("ScreenGui", {
+    Name = "VAIPERXMOD", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    IgnoreGuiInset = true, DisplayOrder = 999,
+    Parent = (gethui and gethui()) or game:GetService("CoreGui"),
+})
+Hub.Gui = gui
+
+local main = new("Frame", {
+    Name = "Main", Size = UDim2.fromOffset(560, 440), Position = UDim2.new(0.5, 0, 0.5, 0),
+    AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = C.bg, BackgroundTransparency = 0.03,
+    BorderSizePixel = 0, Parent = gui,
+})
+new("UICorner", { CornerRadius = UDim.new(0, 10), Parent = main })
+new("UIStroke", { Color = C.red, Thickness = 1.4, Transparency = 0.35, Parent = main })
+local vp0 = workspace.CurrentCamera.ViewportSize
+new("UIScale", { Scale = math.clamp(math.min(vp0.X / 620, vp0.Y / 500), 0.55, 1), Parent = main })
+
+new("Frame", { Size = UDim2.new(1, -28, 0, 2), Position = UDim2.fromOffset(14, 0), BackgroundColor3 = C.red, BorderSizePixel = 0, Parent = main })
+local function bracket(x, y, ax, ay)
+    new("Frame", { Size = UDim2.fromOffset(16, 2), Position = UDim2.new(x, 0, y, 0), AnchorPoint = Vector2.new(ax, ay), BackgroundColor3 = C.red, BorderSizePixel = 0, Parent = main })
+    new("Frame", { Size = UDim2.fromOffset(2, 16), Position = UDim2.new(x, 0, y, 0), AnchorPoint = Vector2.new(ax, ay), BackgroundColor3 = C.red, BorderSizePixel = 0, Parent = main })
+end
+bracket(0, 0, 0, 0); bracket(1, 0, 1, 0); bracket(0, 1, 0, 1); bracket(1, 1, 1, 1)
+
+local header = new("Frame", { Size = UDim2.new(1, 0, 0, 60), BackgroundTransparency = 1, Parent = main })
+
+local logoAsset = ""
+pcall(function()
+    if not isfile("vpx_logo.png") then
+        writefile("vpx_logo.png", game:HttpGet("https://i.postimg.cc/C5j0q6bC/VAIPERX-SHOP-icon.jpg"))
+    end
+    logoAsset = getcustomasset("vpx_logo.png")
+end)
+
+local logo = new("ImageLabel", {
+    Size = UDim2.fromOffset(44, 44), Position = UDim2.fromOffset(16, 8), BackgroundColor3 = C.panel2,
+    Image = logoAsset, ScaleType = Enum.ScaleType.Crop, Parent = header,
+})
+new("UICorner", { CornerRadius = UDim.new(1, 0), Parent = logo })
+new("UIStroke", { Color = C.red, Thickness = 1.6, Transparency = 0.15, Parent = logo })
+
+local title = new("TextLabel", {
+    Size = UDim2.fromOffset(240, 24), Position = UDim2.fromOffset(70, 9), BackgroundTransparency = 1,
+    Text = "VAIPERXMOD", Font = Enum.Font.GothamBold, TextSize = 20, TextColor3 = Color3.fromRGB(255, 255, 255),
+    TextXAlignment = Enum.TextXAlignment.Left, Parent = header,
+})
+new("UIGradient", {
+    Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, C.red), ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 140, 150)),
+        ColorSequenceKeypoint.new(1, C.red),
+    }), Parent = title,
+})
+new("TextLabel", {
+    Size = UDim2.fromOffset(280, 14), Position = UDim2.fromOffset(71, 33), BackgroundTransparency = 1,
+    Text = "CYBER AIM SYSTEM // v1.0", Font = Enum.Font.Code, TextSize = 11, TextColor3 = C.dim,
+    TextXAlignment = Enum.TextXAlignment.Left, Parent = header,
+})
+
+local function iconBtn(txt, xoff, cb)
+    local b = new("TextButton", {
+        Size = UDim2.fromOffset(28, 28), Position = UDim2.new(1, xoff, 0, 16), BackgroundColor3 = C.panel2,
+        Text = txt, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = C.dim, AutoButtonColor = false, Parent = header,
+    })
+    new("UICorner", { CornerRadius = UDim.new(0, 6), Parent = b })
+    new("UIStroke", { Color = C.line, Thickness = 1, Parent = b })
+    b.MouseButton1Click:Connect(cb)
+    return b
+end
+iconBtn("X", -38, function() Hub.Stop() end)
+local minBtn = iconBtn("-", -70, function() end)
+
+local dragging, dragStart, startPos = false, nil, nil
+header.InputBegan:Connect(function(io)
+    if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
+        dragging = true; dragStart = io.Position; startPos = main.Position
+        io.Changed:Connect(function()
+            if io.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+table.insert(Hub.Conns, UIS.InputChanged:Connect(function(io)
+    if dragging and (io.UserInputType == Enum.UserInputType.MouseMovement or io.UserInputType == Enum.UserInputType.Touch) then
+        local d = io.Position - dragStart
+        main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end
+end))
+
+local tabBar = new("Frame", { Size = UDim2.new(1, -32, 0, 34), Position = UDim2.fromOffset(16, 62), BackgroundTransparency = 1, Parent = main })
+new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder, Parent = tabBar })
+
+local content = new("Frame", { Size = UDim2.new(1, -32, 1, -112), Position = UDim2.fromOffset(16, 102), BackgroundTransparency = 1, Parent = main })
+
+local pages = {}
+local selectTab
+local function addTab(name, order)
+    local btn = new("TextButton", {
+        Size = UDim2.fromOffset(112, 34), BackgroundColor3 = C.panel, Text = name, Font = Enum.Font.GothamBold,
+        TextSize = 13, TextColor3 = C.dim, AutoButtonColor = false, LayoutOrder = order, Parent = tabBar,
+    })
+    new("UICorner", { CornerRadius = UDim.new(0, 6), Parent = btn })
+    local st = new("UIStroke", { Color = C.line, Thickness = 1, Parent = btn })
+    local pg = new("ScrollingFrame", {
+        Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+        ScrollBarImageColor3 = C.red, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        Visible = false, LayoutOrder = order, Parent = content,
+    })
+    new("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder, Parent = pg })
+    pages[name] = { page = pg, btn = btn, stroke = st }
+    btn.MouseButton1Click:Connect(function() selectTab(name) end)
+    return pg
+end
+
+local function section(parent, name, order)
+    local holder = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = order, Parent = parent })
+    new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = holder })
+    new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Text = "// " .. name, Font = Enum.Font.Code,
+        TextSize = 12, TextColor3 = C.red, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 1, Parent = holder,
+    })
+    local body = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.panel, BackgroundTransparency = 0.15, LayoutOrder = 2, Parent = holder })
+    new("UICorner", { CornerRadius = UDim.new(0, 8), Parent = body })
+    new("UIStroke", { Color = C.line, Thickness = 1, Transparency = 0.4, Parent = body })
+    new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = body })
+    new("UIPadding", { PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = body })
+    return body
+end
+
+local function toggle(parent, name, default, cb)
+    local row = new("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1, Parent = parent })
+    new("TextLabel", { Size = UDim2.new(1, -60, 1, 0), BackgroundTransparency = 1, Text = name, Font = Enum.Font.GothamMedium, TextSize = 14, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, Parent = row })
+    local sw = new("Frame", { Size = UDim2.fromOffset(46, 22), Position = UDim2.new(1, -46, 0.5, -11), BackgroundColor3 = C.panel2, Parent = row })
+    new("UICorner", { CornerRadius = UDim.new(1, 0), Parent = sw })
+    local st = new("UIStroke", { Color = C.line, Thickness = 1, Parent = sw })
+    local knob = new("Frame", { Size = UDim2.fromOffset(16, 16), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = C.dim, Parent = sw })
+    new("UICorner", { CornerRadius = UDim.new(1, 0), Parent = knob })
+    local state = default
+    local function render()
+        TweenService:Create(sw, TweenInfo.new(0.15), { BackgroundColor3 = state and C.red or C.panel2 }):Play()
+        TweenService:Create(st, TweenInfo.new(0.15), { Color = state and C.redSoft or C.line }):Play()
+        TweenService:Create(knob, TweenInfo.new(0.15), {
+            Position = state and UDim2.fromOffset(27, 3) or UDim2.fromOffset(3, 3),
+            BackgroundColor3 = state and Color3.fromRGB(255, 255, 255) or C.dim,
+        }):Play()
+    end
+    local btn = new("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", Parent = row })
+    btn.MouseButton1Click:Connect(function() state = not state; render(); cb(state) end)
+    render()
+    return row
+end
+
+local function slider(parent, name, min, max, default, cb)
+    local row = new("Frame", { Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, Parent = parent })
+    new("TextLabel", { Size = UDim2.new(1, -60, 0, 18), BackgroundTransparency = 1, Text = name, Font = Enum.Font.GothamMedium, TextSize = 14, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, Parent = row })
+    local val = new("TextLabel", { Size = UDim2.fromOffset(60, 18), Position = UDim2.new(1, -60, 0, 0), BackgroundTransparency = 1, Text = tostring(default), Font = Enum.Font.Code, TextSize = 14, TextColor3 = C.red, TextXAlignment = Enum.TextXAlignment.Right, Parent = row })
+    local track = new("Frame", { Size = UDim2.new(1, 0, 0, 8), Position = UDim2.new(0, 0, 0, 26), BackgroundColor3 = C.panel2, Parent = row })
+    new("UICorner", { CornerRadius = UDim.new(1, 0), Parent = track })
+    local fill = new("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = C.red, Parent = track })
+    new("UICorner", { CornerRadius = UDim.new(1, 0), Parent = fill })
+    local knob = new("Frame", { Size = UDim2.fromOffset(14, 14), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0), BackgroundColor3 = Color3.fromRGB(255, 255, 255), Parent = track })
+    new("UICorner", { CornerRadius = UDim.new(1, 0), Parent = knob })
+    local value = default
+    local function set(v, fire)
+        value = math.clamp(v, min, max)
+        local a = (value - min) / (max - min)
+        fill.Size = UDim2.new(a, 0, 1, 0)
+        knob.Position = UDim2.new(a, 0, 0.5, 0)
+        val.Text = tostring(math.floor(value * 100 + 0.5) / 100)
+        if fire then cb(value) end
+    end
+    local drag = false
+    local function fromX(x)
+        local abs = track.AbsolutePosition.X
+        local w = math.max(track.AbsoluteSize.X, 1)
+        set(min + (max - min) * math.clamp((x - abs) / w, 0, 1), true)
+    end
+    track.InputBegan:Connect(function(io)
+        if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
+            drag = true; fromX(io.Position.X)
+        end
+    end)
+    table.insert(Hub.Conns, UIS.InputChanged:Connect(function(io)
+        if drag and (io.UserInputType == Enum.UserInputType.MouseMovement or io.UserInputType == Enum.UserInputType.Touch) then fromX(io.Position.X) end
+    end))
+    table.insert(Hub.Conns, UIS.InputEnded:Connect(function(io)
+        if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then drag = false end
+    end))
+    set(default, false)
+    return row
+end
+
+local function keybind(parent, name, default, cb)
+    local row = new("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1, Parent = parent })
+    new("TextLabel", { Size = UDim2.new(1, -96, 1, 0), BackgroundTransparency = 1, Text = name, Font = Enum.Font.GothamMedium, TextSize = 14, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, Parent = row })
+    local btn = new("TextButton", { Size = UDim2.fromOffset(88, 26), Position = UDim2.new(1, -88, 0.5, -13), BackgroundColor3 = C.panel2, Text = default.Name, Font = Enum.Font.Code, TextSize = 13, TextColor3 = C.red, AutoButtonColor = false, Parent = row })
+    new("UICorner", { CornerRadius = UDim.new(0, 6), Parent = btn })
+    new("UIStroke", { Color = C.red, Thickness = 1, Transparency = 0.5, Parent = btn })
+    local listening = false
+    btn.MouseButton1Click:Connect(function() listening = true; btn.Text = "..." end)
+    table.insert(Hub.Conns, UIS.InputBegan:Connect(function(io)
+        if not listening then return end
+        if io.UserInputType == Enum.UserInputType.Keyboard or io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.MouseButton2 then
+            listening = false
+            local k = (io.KeyCode ~= Enum.KeyCode.Unknown) and io.KeyCode or io.UserInputType
+            btn.Text = k.Name
+            cb(k)
+        end
+    end))
+    return row
+end
+
+local function button(parent, name, cb)
+    local b = new("TextButton", { Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = C.panel2, Text = name, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = C.red, AutoButtonColor = false, Parent = parent })
+    new("UICorner", { CornerRadius = UDim.new(0, 6), Parent = b })
+    new("UIStroke", { Color = C.red, Thickness = 1, Transparency = 0.45, Parent = b })
+    if cb then b.MouseButton1Click:Connect(cb) end
+    return b
+end
+
+local function label(parent, text)
+    return new("TextLabel", { Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Text = text, Font = Enum.Font.Code, TextSize = 12, TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Left, Parent = parent })
+end
+
+local aimPage = addTab("AIM", 1)
+local s1 = section(aimPage, "SILENT AIM", 1)
+toggle(s1, "Silent Aim (Server Hit)", true, function(v) Hub.Flags.SilentAim = v end)
+slider(s1, "Aim FOV", 10, 600, 120, function(v) Hub.Flags.FOV = v end)
+toggle(s1, "FOV Circle", true, function(v) Hub.Flags.FovCircle = v end)
+
+local s2 = section(aimPage, "CAMERA AIMBOT", 2)
+toggle(s2, "Aimbot", false, function(v) Hub.Flags.Aim = v end)
+keybind(s2, "Aim Key (hold)", Enum.KeyCode.E, function(k) Hub.Flags.AimKey = k end)
+slider(s2, "Smoothness", 0.02, 1, 0.25, function(v) Hub.Flags.Smooth = v end)
+toggle(s2, "Visible Check", true, function(v) Hub.Flags.VisCheck = v end)
+local partBtn = button(s2, "Target Part: HEAD")
+partBtn.MouseButton1Click:Connect(function()
+    Hub.Flags.AimPart = (Hub.Flags.AimPart == "Head") and "Torso" or "Head"
+    partBtn.Text = "Target Part: " .. string.upper(Hub.Flags.AimPart)
+end)
+
+local espPage = addTab("ESP", 2)
+local s3 = section(espPage, "PLAYER ESP", 1)
+toggle(s3, "ESP Master", true, function(v) Hub.Flags.ESP = v end)
+toggle(s3, "Box", true, function(v) Hub.Flags.ESPBox = v end)
+toggle(s3, "Name", true, function(v) Hub.Flags.ESPName = v end)
+toggle(s3, "Health Bar", true, function(v) Hub.Flags.ESPHealth = v end)
+toggle(s3, "Distance", true, function(v) Hub.Flags.ESPDist = v end)
+toggle(s3, "Tracer", true, function(v) Hub.Flags.ESPTracer = v end)
+toggle(s3, "Head Dot", true, function(v) Hub.Flags.ESPHead = v end)
+slider(s3, "Max Distance", 50, 2000, 900, function(v) Hub.Flags.MaxDist = v end)
+
+local cfgPage = addTab("CONFIG", 3)
+local s4 = section(cfgPage, "SYSTEM", 1)
+label(s4, "VAIPERXMOD // CYBER AIM SYSTEM")
+label(s4, "Silent Aim: game-native hit redirect")
+label(s4, "Aimbot: camera lock with smoothing")
+button(s4, "RESET SETTINGS", function()
+    Hub.Flags.FOV = 120; Hub.Flags.Smooth = 0.25; Hub.Flags.SilentAim = true
+    Hub.Flags.ESP = true; Hub.Flags.MaxDist = 900; Hub.Flags.AimPart = "Head"
+    partBtn.Text = "Target Part: HEAD"
+end)
+button(s4, "UNLOAD VAIPERXMOD", function() Hub.Stop() end)
+
+selectTab = function(name)
+    for n, d in pairs(pages) do
+        d.page.Visible = (n == name)
+        TweenService:Create(d.btn, TweenInfo.new(0.15), {
+            BackgroundColor3 = (n == name) and C.redDark or C.panel,
+            TextColor3 = (n == name) and Color3.fromRGB(255, 255, 255) or C.dim,
+        }):Play()
+        TweenService:Create(d.stroke, TweenInfo.new(0.15), { Color = (n == name) and C.red or C.line }):Play()
+    end
+end
+selectTab("AIM")
+
+local status = new("TextLabel", {
+    Size = UDim2.new(1, -32, 0, 16), Position = UDim2.new(0, 16, 1, -20), BackgroundTransparency = 1,
+    Text = "", Font = Enum.Font.Code, TextSize = 11, TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Left, Parent = main,
+})
+task.spawn(function()
+    while Hub.Running do
+        status.Text = string.format("SILENT:%s  FOV:%d  AIM:%s  ESP:%s  TARGETS:%d",
+            Hub.Flags.SilentAim and "ON" or "OFF", math.floor(Hub.Flags.FOV),
+            Hub.Flags.Aim and "ON" or "OFF", Hub.Flags.ESP and "ON" or "OFF", #getTargets())
+        task.wait(0.4)
+    end
+end)
+
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    content.Visible = not minimized
+    tabBar.Visible = not minimized
+    status.Visible = not minimized
+    TweenService:Create(main, TweenInfo.new(0.2), { Size = minimized and UDim2.fromOffset(560, 60) or UDim2.fromOffset(560, 440) }):Play()
+    minBtn.Text = minimized and "+" or "-"
+end)
+
+function Hub.Stop()
+    Hub.Running = false
+    pcall(function() RunService:UnbindFromRenderStep("VaiperX_Render") end)
+    for _, c in ipairs(Hub.Conns) do pcall(function() c:Disconnect() end) end
+    clearESP()
+    for _, o in pairs(Hub.Drawings) do pcall(function() o:Remove() end) end
+    Hub.Drawings = {}
+    if SA then pcall(function() SA.Enabled = false; SA._setCaliber = OrigSetCaliber end) end
+    pcall(function() gui:Destroy() end)
+    if getgenv().VaiperX == Hub then getgenv().VaiperX = nil end
+end
+
+print("VAIPERXMOD loaded | SA:", SA ~= nil, "| targets:", #getTargets())
+return true
